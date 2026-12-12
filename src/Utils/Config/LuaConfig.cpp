@@ -769,6 +769,7 @@ namespace LuaConfig{
 
         std::string chunk, line;
         int lineNo = 0;
+        size_t errorCount = 0;
         while (std::getline(file, line)) {
             ++lineNo;
             if (!chunk.empty()) chunk += '\n';
@@ -778,6 +779,7 @@ namespace LuaConfig{
             int rc = luaL_loadstring(g_lua_state, chunk.c_str());
             if (rc == LUA_OK) {
                 if (lua_pcall(g_lua_state, 0, 0, 0) != LUA_OK) {
+                    ++errorCount;
                     const char* err = lua_tostring(g_lua_state, -1);
                     LOG_WARN("{}:{}: {}", path.filename().string(), lineNo,
                              err ? err : "unknown");
@@ -786,6 +788,7 @@ namespace LuaConfig{
             } else if (rc == LUA_ERRSYNTAX) {
                 lua_pop(g_lua_state, 1);
             } else {
+                ++errorCount;
                 const char* err = lua_tostring(g_lua_state, -1);
                 LOG_WARN("{}:{}: {}", path.filename().string(), lineNo, err ? err : "unknown");
                 lua_pop(g_lua_state, 1);
@@ -793,6 +796,7 @@ namespace LuaConfig{
             }
         }
         if (!chunk.empty()) {
+            ++errorCount;
             LOG_WARN("{}: incomplete statement at end of file", path.filename().string());
         }
 
@@ -814,6 +818,11 @@ namespace LuaConfig{
         lua_pop(g_lua_state, 1);
 
         g_currentFile.clear();
+        const auto entries = g_fileDepots.find(filePath);
+        LOG_PACKAGE_INFO("ParseFile: file={} lines={} configured_ids={} errors={} total_configured_ids={}",
+                         filePath, lineNo,
+                         entries != g_fileDepots.end() ? entries->second.size() : 0,
+                         errorCount, DepotKeySet.size());
     }
 
     // ── directory scanner ────────────────────────────────────────

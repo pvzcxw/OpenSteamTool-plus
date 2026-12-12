@@ -16,6 +16,7 @@
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
+#include <utility>
 #include <vector>
 #include <windows.h>
 
@@ -346,9 +347,11 @@ namespace {
         return changed;
     }
 
-    bool SyncConfiguredLicenseVectors(PackageInfo* pPkg, bool* pChanged = nullptr)
+    bool SyncConfiguredLicenseVectors(PackageInfo* pPkg, bool* pChanged = nullptr,
+                                      std::vector<AppId_t>* pNewAppIds = nullptr)
     {
         if (pChanged) *pChanged = false;
+        if (pNewAppIds) pNewAppIds->clear();
         if (!pPkg) return false;
 
         const std::vector<AppId_t> configuredIds = LuaConfig::GetAllConfiguredIds();
@@ -360,7 +363,7 @@ namespace {
         std::unordered_set<AppId_t> depotOnlyIds;
         for (AppId_t id : configuredIds)
         {
-            if (Hooks_Misc::IsAppInfoId(id))
+            if (!Hooks_Misc::IsDepotOnlyId(id) || Hooks_Misc::IsAppInfoId(id))
             {
                 appIds.push_back(id);
                 appInfoIds.insert(id);
@@ -374,12 +377,21 @@ namespace {
 
         bool appChanged = false;
         bool depotChanged = false;
-        // Keep the package's app and depot domains disjoint. A real appinfo ID
-        // belongs only in AppIdVec; a depot-only ID belongs only in DepotIdVec.
+        // Keep unresolved IDs in AppIdVec so Steam can request their appinfo.
+        // Only explicit PICS unknown_appids may move IDs into DepotIdVec.
+        // A missing cache/name capture must not remove apps from that walk.
         const bool removedDepotIdsFromApps = RemoveAllIds(&pPkg->AppIdVec, depotOnlyIds);
         const bool removedAppIdsFromDepots = RemoveAllIds(&pPkg->DepotIdVec, appInfoIds);
+
+        std::vector<AppId_t> newAppIds;
+        newAppIds.reserve(appIds.size());
+        for (AppId_t id : appIds)
+            if (!VectorContainsId(pPkg->AppIdVec, id))
+                newAppIds.push_back(id);
+
         if (!AppendUniqueIds(&pPkg->AppIdVec, appIds, &appChanged))
             return false;
+        if (pNewAppIds) *pNewAppIds = std::move(newAppIds);
         if (!AppendUniqueIds(&pPkg->DepotIdVec, depotIds, &depotChanged))
             return false;
 
@@ -421,7 +433,14 @@ namespace {
         }
 
         bool changed = false;
-        if (!SyncConfiguredLicenseVectors(pPkg, &changed))
+        std::vector<AppId_t> newAppIds;
+        const bool synchronized = SyncConfiguredLicenseVectors(pPkg, &changed, &newAppIds);
+        for (AppId_t id : newAppIds)
+            Hooks_SteamUI::QueueAddition(id);
+        if (!newAppIds.empty())
+            LOG_PACKAGE_INFO("InitFakeLicenseOnce: queued {} app/pending UI addition(s)",
+                             newAppIds.size());
+        if (!synchronized)
         {
             LOG_PACKAGE_WARN("InitFakeLicenseOnce: failed to synchronize app/depot license vectors");
             return false;
@@ -530,14 +549,19 @@ namespace {
                             (refreshWasPending && !g_licenseRefreshPending);
 
         bool vectorsChanged = false;
-        if (g_licenseInitialized && g_pInjectedPackageInfo &&
-            SyncConfiguredLicenseVectors(g_pInjectedPackageInfo, &vectorsChanged) && vectorsChanged)
+        std::vector<AppId_t> newAppIds;
+        const bool vectorsSynced = g_licenseInitialized && g_pInjectedPackageInfo &&
+            SyncConfiguredLicenseVectors(g_pInjectedPackageInfo, &vectorsChanged, &newAppIds);
+        for (AppId_t id : newAppIds)
+            Hooks_SteamUI::QueueAddition(id);
+
+        if (vectorsSynced)
         {
             // A PICS response may have changed a previously unknown ID into an
             // appinfo-backed app; remove it from DepotIdVec and rebuild once.
-            if (!indexRebuilt && !g_licenseRefreshPending)
+            if (vectorsChanged && !indexRebuilt && !g_licenseRefreshPending)
                 indexRebuilt = MarkLicenseAsChangedAndProcessUpdates();
-            if (!indexRebuilt)
+            if (vectorsChanged && !indexRebuilt)
                 g_licenseRefreshPending = true;
         }
 
@@ -692,7 +716,7 @@ namespace Hooks_Package {
         std::unordered_set<AppId_t> depotOnlyIds;
         for (AppId_t id : additions)
         {
-            if (Hooks_Misc::IsAppInfoId(id))
+            if (!Hooks_Misc::IsDepotOnlyId(id) || Hooks_Misc::IsAppInfoId(id))
             {
                 appAdditions.push_back(id);
                 appInfoIds.insert(id);
@@ -705,6 +729,12 @@ namespace Hooks_Package {
         }
         const bool removedDepotIdsFromApps = RemoveAllIds(&pPkg->AppIdVec, depotOnlyIds);
         const bool removedAppIdsFromDepots = RemoveAllIds(&pPkg->DepotIdVec, appInfoIds);
+
+        std::vector<AppId_t> uiAdditions;
+        uiAdditions.reserve(appAdditions.size());
+        for (AppId_t id : appAdditions)
+            if (!VectorContainsId(pPkg->AppIdVec, id))
+                uiAdditions.push_back(id);
 
         bool appsAdded = false;
         bool depotsAdded = false;
@@ -721,6 +751,17 @@ namespace Hooks_Package {
         std::unordered_set<AppId_t> addedIds(additions.begin(), additions.end());
         for (AppId_t id : additions)
             Hooks_SteamUI::CancelRemoval(id);
+
+        // SteamUI does not rebuild its app map just because package 0 changed.
+        // Preserve notifications even when the license-index swap is deferred.
+        if (appAppendOk)
+        {
+            for (AppId_t id : uiAdditions)
+                Hooks_SteamUI::QueueAddition(id);
+            if (!uiAdditions.empty())
+                LOG_PACKAGE_INFO("NotifyLicenseChanged: queued {} app/pending UI addition(s)",
+                                 uiAdditions.size());
+        }
 
         if (!appsAdded && !depotsAdded && !removedCount)
         {

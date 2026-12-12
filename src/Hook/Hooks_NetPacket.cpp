@@ -1,12 +1,14 @@
 #include "Hooks_NetPacket.h"
 #include "Utils/SteamMetadata/ManifestClient.h"
 #include "Hooks_Misc.h"
+#include "Hooks_SteamUI.h"
 #include "HookMacros.h"
 #include "dllmain.h"
 #include "Hook/Hooks_Decryption.h"
 #include "Utils/Tickets/AppTicket.h"
 #include "Utils/Support/FnvHash.h"
 #include "Utils/CloudRedirect/CloudRedirectHost.h"
+#include "Utils/SteamMetadata/PicsRequest.h"
 #include <algorithm>
 #include <chrono>
 #include <format>
@@ -52,9 +54,6 @@ namespace
     uint32 g_cbSendNewBody = 0;
     bool g_NeedReplaceSend = false;
     bool g_SuppressSend = false; // drop the outbound frame entirely (cloud RPC answered locally)
-    // A separate, small PICS request for configured IDs. Keeping this thread-
-    // local avoids coupling it to the shared body-replacement scratch buffer.
-    thread_local std::vector<uint8> g_ConfiguredPicsBody;
     uint8 g_SendPacketPool[kPacketPoolSize][kMaxPacketSize];
     int g_SendPacketPoolIdx = 0;
 
@@ -289,80 +288,39 @@ namespace
 namespace Hooks_NetPacket_AccessToken
 {
 
-    void HandleSend(const uint8 *pBody, uint32 cbBody, std::vector<uint8>& configuredRequestBody)
+    bool HandleSend(const uint8 *pBody, uint32 cbBody)
     {
-        configuredRequestBody.clear();
         CMsgClientPICSProductInfoRequest req;
         if (!req.ParseFromArray(pBody, cbBody))
         {
             LOG_PICS_WARN("Failed to ParseFromArray CMsgClientPICSProductInfoRequest");
-            return;
+            return false;
         }
-
-        // Do not turn a normal, potentially 1K+ app metadata refresh into a
-        // full product-info request. That made Steam request the bodies for
-        // every app in the batch and the CM refresh timed out before configured
-        // appinfo was available. Preserve the original request byte-for-byte;
-        // send one separate full-data request containing only our configured
-        // IDs so appinfo can be populated without inflating Steam's batch.
-        std::unordered_set<AppId_t> requested;
-        requested.reserve(static_cast<size_t>(req.apps_size()) + 16);
-        for (const auto &app : req.apps())
-            if (app.has_appid()) requested.insert(app.appid());
-
         const std::vector<AppId_t> configuredIds = LuaConfig::GetAllConfiguredIds();
-        if (configuredIds.empty())
-            return;
-
-        const bool originalContainsFullData =
-            !req.has_meta_data_only() || !req.meta_data_only();
-        CMsgClientPICSProductInfoRequest configuredReq;
-        std::vector<AppId_t> requestedIds;
-        requestedIds.reserve(configuredIds.size());
+        std::vector<PicsRequest::ConfiguredApp> configured;
+        configured.reserve(configuredIds.size());
         for (AppId_t appId : configuredIds)
-        {
-            if (appId == 0 ||
-                (originalContainsFullData && requested.contains(appId)))
-                continue;
-            auto *app = configuredReq.add_apps();
-            app->set_appid(appId);
-            const uint64_t token = LuaConfig::GetAccessToken(appId);
-            if (token)
-            {
-                app->set_access_token(token);
-            }
-            requestedIds.push_back(appId);
-        }
+            configured.emplace_back(appId, LuaConfig::GetAccessToken(appId));
+        const int originalApps = req.apps_size();
+        if (!PicsRequest::Amend(req, configured))
+            return false;
 
-        if (requestedIds.empty())
-            return;
-
-        configuredReq.set_meta_data_only(false);
-        if (req.has_sequence_number())
-            configuredReq.set_sequence_number(req.sequence_number());
-        if (req.has_single_response())
-            configuredReq.set_single_response(req.single_response());
-
-        const size_t bodySize = configuredReq.ByteSizeLong();
+        const size_t bodySize = req.ByteSizeLong();
         if (bodySize > kMaxBodySize)
         {
-            LOG_PICS_WARN("Configured PICS request is too large ({} bytes, {} IDs)",
-                          bodySize, requestedIds.size());
-            return;
+            LOG_PICS_WARN("Amended PICS request exceeds body limit: bytes={}", bodySize);
+            return false;
         }
-        configuredRequestBody.resize(bodySize);
-        if (!configuredReq.SerializeToArray(configuredRequestBody.data(),
-                                             static_cast<int>(configuredRequestBody.size())))
+        if (!req.SerializeToArray(g_SendNewBody, static_cast<int>(bodySize)))
         {
-            configuredRequestBody.clear();
-            LOG_PICS_WARN("Failed to encode configured-only PICS request");
-            return;
+            LOG_PICS_WARN("Failed to encode amended PICS request");
+            return false;
         }
-
-        LOG_PICS_INFO("Queued targeted full appinfo request: IDs=[{}] ({} bytes, sequence={}, meta_data_only=false); original {}-app request remains unchanged (meta_data_only={})",
-                      FormatAppIdList(requestedIds), bodySize,
-                      req.has_sequence_number() ? req.sequence_number() : 0,
-                      req.apps_size(), req.has_meta_data_only() ? req.meta_data_only() : false);
+        g_cbSendNewBody = static_cast<uint32>(bodySize);
+        LOG_PICS_INFO("Amended native PICS request: apps={}->{} configured=[{}] bytes={} sequence={} meta_data_only=false (one frame, original job header)",
+                      originalApps, req.apps_size(), FormatAppIdList(configuredIds),
+                      bodySize, req.sequence_number());
+        return true;
     }
 
     void HandleRecv(const uint8 *pBody, uint32 cbBody)
@@ -385,23 +343,34 @@ namespace Hooks_NetPacket_AccessToken
                 continue;
             responseAppIds.push_back(app.appid());
             appRecords.insert_or_assign(app.appid(), &app);
+            if (LuaConfig::HasDepot(app.appid(), false))
+            {
+                if (Hooks_Misc::ObservePicsAppId(app.appid(), true))
+                    Hooks_SteamUI::QueueAddition(app.appid());
+            }
         }
 
-        std::vector<AppId_t> unknownAppIds;
+        const std::vector<AppId_t> unknownAppIds(
+            response.unknown_appids().begin(), response.unknown_appids().end());
+        for (AppId_t id : unknownAppIds)
+            if (LuaConfig::HasDepot(id, false))
+            {
+                Hooks_Misc::ObservePicsAppId(id, false);
+                Hooks_SteamUI::CancelRemoval(id);
+            }
         size_t missingTokenCount = 0;
         size_t emptyBufferCount = 0;
         for (const auto& app : response.apps())
         {
             if (app.has_missing_token() && app.missing_token()) ++missingTokenCount;
-            if (app.has_unknown_app() && app.unknown_app()) unknownAppIds.push_back(app.appid());
             if (!app.has_buffer() || app.buffer().empty()) ++emptyBufferCount;
         }
 
-        LOG_PICS_INFO("PICS response eMsg=8904: body={} bytes apps={} packages={} missing_token={} unknown_apps={} empty_buffers={} response_pending={} http_min_interval={} configured_ids={} app_ids=[{}] unknown_app_ids=[{}]",
+        LOG_PICS_INFO("PICS response eMsg=8904: body={} bytes apps={} packages={} missing_token={} empty_inline_buffers={} response_pending={} meta_data_only={} http_min_size={} http_host={} configured_ids={} app_ids=[{}] unknown_app_ids=[{}]",
                       cbBody, response.apps_size(), response.packages_size(),
-                      missingTokenCount, unknownAppIds.size(), emptyBufferCount,
+                      missingTokenCount, emptyBufferCount,
                       response.has_response_pending() ? response.response_pending() : 0,
-                      response.has_http_min_interval() ? response.http_min_interval() : 0,
+                      response.meta_data_only(), response.http_min_size(), response.http_host(),
                       configuredIds.size(), FormatAppIdList(responseAppIds), FormatAppIdList(unknownAppIds));
 
         size_t logged = 0;
@@ -418,7 +387,7 @@ namespace Hooks_NetPacket_AccessToken
             if (it == appRecords.end())
             {
                 const bool explicitlyUnknown = std::find(unknownAppIds.begin(), unknownAppIds.end(), appId) != unknownAppIds.end();
-                LOG_PICS_WARN("PICS response packet has no app record for configured ID {} (explicitly_unknown={}, response_pending={}); another response packet may still contain it",
+                LOG_PICS_DEBUG("PICS response packet has no app record for configured ID {} (explicitly_unknown={}, response_pending={}); another response packet may still contain it",
                               appId, explicitlyUnknown,
                               response.has_response_pending() ? response.response_pending() : 0);
                 continue;
@@ -426,17 +395,21 @@ namespace Hooks_NetPacket_AccessToken
 
             const auto& app = *it->second;
             const size_t bufferSize = app.has_buffer() ? app.buffer().size() : 0;
-            LOG_PICS_INFO("PICS app record {}: missing_token={} unknown_app={} has_buffer={} buffer_bytes={} access_token_present={}",
+            const bool hasInlineInfo = bufferSize != 0;
+            const bool hasHttpInfo = !response.meta_data_only() &&
+                !response.http_host().empty() && app.has_size() && app.size() != 0 &&
+                app.has_sha() && !app.sha().empty();
+            LOG_PICS_INFO("PICS app record {}: missing_token={} change_number={} has_buffer={} buffer_bytes={} sha_bytes={} advertised_size={}",
                           appId, app.has_missing_token() ? app.missing_token() : false,
-                          app.has_unknown_app() ? app.unknown_app() : false,
-                          app.has_buffer(), bufferSize, app.has_access_token() && app.access_token() != 0);
-            if (!app.has_buffer() || bufferSize == 0 ||
-                (app.has_missing_token() && app.missing_token()) ||
-                (app.has_unknown_app() && app.unknown_app()))
+                          app.change_number(), app.has_buffer(), bufferSize,
+                          app.sha().size(), app.size());
+            if ((!hasInlineInfo && !hasHttpInfo) ||
+                (app.has_missing_token() && app.missing_token()))
             {
-                LOG_PICS_WARN("PICS appinfo unavailable for configured ID {}: token_missing={} unknown_app={} buffer_bytes={}",
+                LOG_PICS_WARN("PICS appinfo payload unavailable for configured ID {}: token_missing={} meta_data_only={} http_host={} sha_bytes={} advertised_size={} buffer_bytes={}",
                               appId, app.has_missing_token() && app.missing_token(),
-                              app.has_unknown_app() && app.unknown_app(), bufferSize);
+                              response.meta_data_only(), response.http_host(), app.sha().size(),
+                              app.size(), bufferSize);
             }
         }
     }
@@ -1671,7 +1644,6 @@ namespace
     {
         g_NeedReplaceSend = false;
         g_SuppressSend = false;
-        g_ConfiguredPicsBody.clear();
 
         LOG_NETPACKET_DEBUG("Send eMsg {}({}) (cbBody={}, cbHdr={})",
                             MsgName(eMsg), static_cast<uint32>(eMsg), cbBody, cbHdr);
@@ -1690,7 +1662,7 @@ namespace
         }
 
         case k_EMsgClientPICSProductInfoRequest: // 8903
-            Hooks_NetPacket_AccessToken::HandleSend(pBody, cbBody, g_ConfiguredPicsBody);
+            g_NeedReplaceSend = Hooks_NetPacket_AccessToken::HandleSend(pBody, cbBody);
             return;
 
         case k_EMsgClientGamesPlayed:             // 742
@@ -1822,7 +1794,6 @@ namespace
         const uint8 *pHdr, *pBody;
         uint32 cbHdr, cbBody;
         bool result;
-        g_ConfiguredPicsBody.clear();
         if (UnpackRaw(pubData, cubData, eMsg, pHdr, cbHdr, pBody, cbBody))
         {
             Hooks_NetPacket_TicketFetch::CaptureContext(
@@ -1868,30 +1839,6 @@ namespace
                 result = oBBuildAndAsyncSendFrame(pObject, eWebSocketOpCode, pubData, cubData);
             }
 
-            // Send the bounded full-data lookup only after the original frame
-            // was accepted. Calling the trampoline avoids re-entering this
-            // hook; ReplaceSendPacket preserves the original protobuf header.
-            if (result && eMsg == k_EMsgClientPICSProductInfoRequest &&
-                !g_ConfiguredPicsBody.empty())
-            {
-                uint32 configuredSize = 0;
-                uint8 *configuredPacket = ReplaceSendPacket(
-                    pubData, cbHdr, pHdr,
-                    g_ConfiguredPicsBody.data(),
-                    static_cast<uint32>(g_ConfiguredPicsBody.size()),
-                    &configuredSize);
-                if (configuredPacket)
-                {
-                    const bool configuredSent = oBBuildAndAsyncSendFrame(
-                        pObject, eWebSocketOpCode, configuredPacket, configuredSize);
-                    LOG_PICS_INFO("Targeted PICS request send {} ({} bytes)",
-                                  configuredSent ? "accepted" : "failed", configuredSize);
-                }
-                else
-                {
-                    LOG_PICS_WARN("Could not assemble targeted PICS request packet");
-                }
-            }
         }
         else
         {

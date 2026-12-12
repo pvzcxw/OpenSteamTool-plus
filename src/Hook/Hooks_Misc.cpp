@@ -2,6 +2,7 @@
 #include "HookMacros.h"
 #include "Utils/HookSupport/VehCommon.h"
 #include "dllmain.h"
+#include <mutex>
 
 namespace {
     // ── Resolve-only functions ─────────────────────────────────────
@@ -10,7 +11,9 @@ namespace {
     // ── VEH-captured functions (one-shot int3) ───────────────────────────────
     // On int3 hit, ctx->Rcx is stored to the named output variable.
     CAPTURE_THIS_FUNC(GetAppIDForCurrentPipe, AppId_t,      g_steamEngine,    void*);
-    CAPTURE_THIS_FUNC(GetAppDataFromAppInfo,  int64,        g_pCAppInfoCache, void*, AppId_t, const char*, uint8*, int32);
+    RESOLVE_FUNC(GetAppDataFromAppInfo, int64, void* pCache, AppId_t appId,
+                 const char* key, uint8* out, int32 outSize);
+    std::atomic<void*> g_pCAppInfoCache{nullptr};
 
     // Assumes one game at a time.  Set by SpawnProcess VEH when -onlinefix
     // is detected; cleared when a non-onlinefix game launches.
@@ -18,6 +21,8 @@ namespace {
     // True once the game starts SteamNetworkingSockets P2P (see GetAppID handler).
     bool      g_NetworkingSocketsActive;
     std::unordered_map<AppId_t, std::string> g_GameNameCache;
+    std::mutex g_appInfoKindMutex;
+    std::unordered_map<AppId_t, bool> g_picsAppIds;
 
 
     // ── SpawnProcess interception ────────────────────────────────────────────
@@ -78,23 +83,26 @@ namespace {
     }
 
     // CAppInfoCache::GetOrAddAppData
-    // The injected package keeps Lua-provided ids in PackageInfo::AppIdVec.
-    // Some of those ids can actually be depot ids, but we cannot trust the
-    // Lua config to classify app ids and depot ids for us. In offline mode,
-    // depot ids usually have only placeholder appinfo data. That blocks
-    // CClientAppManager_ProcessPendingLicenseUpdates, because it waits for
-    // every AppIdVec entry to have resolved appinfo unless the entry has been
-    // marked as a known-unknown id by the PICS path. For injected ids that
-    // still have placeholder appinfo, set skip_flag so Steam treats them like
-    // PICS unknown_appids instead of keeping the license update pending.
+    // Unresolved does not mean unknown: setting bSkipFlag here suppresses
+    // Steam's pending appinfo work for actual apps as well as depots. Let the
+    // native PICS response handler set that flag for explicit unknown_appids.
     HOOK_FUNC(GetOrAddAppData,CAppData*,void* pCache, AppId_t appId,bool bCreate)
     {
+        void* expected = nullptr;
+        if (pCache && g_pCAppInfoCache.compare_exchange_strong(
+                expected, pCache, std::memory_order_release, std::memory_order_relaxed))
+            LOG_MISC_INFO("GetOrAddAppData: captured CAppInfoCache {}", pCache);
+
         CAppData* pData = oGetOrAddAppData(pCache, appId, bCreate);
-        // LOG_MISC_TRACE("GetOrAddAppData: appId={} bCreate={} -> pData={}", appId, bCreate, pData ? pData->DebugString() : "null");
-        // TODO: find a more robust way
-        if (LuaConfig::HasDepot(appId, false) && pData && !bCreate && pData->IsUnresolvedAppInfo()) {
-            LOG_MISC_DEBUG("GetOrAddAppData: Marking appId {} as skip_flag=true to bypass license update blocking", appId);
-            pData->bSkipFlag = true;
+        if (pData && LuaConfig::HasDepot(appId, false))
+        {
+            if (!pData->HasEmptyAppInfoSha())
+                Hooks_Misc::ObservePicsAppId(appId, true);
+            else if (!bCreate && pData->IsUnresolvedAppInfo())
+            {
+                LOG_MISC_DEBUG("GetOrAddAppData: marking unresolved configured ID {} skip_flag=true", appId);
+                pData->bSkipFlag = true;
+            }
         }
         return pData;
     }
@@ -103,23 +111,23 @@ namespace {
 namespace Hooks_Misc {
     void Install() {
         RESOLVE_C(CUtlBufferEnsureCapacity);
+        RESOLVE_C(GetAppDataFromAppInfo);
+        g_pCAppInfoCache.store(nullptr, std::memory_order_release);
 
         ARM_CAPTURE_C(GetAppIDForCurrentPipe);
-        ARM_CAPTURE_C(GetAppDataFromAppInfo);
 
         ARM_INT3_C(SpawnProcess, true, &OnSpawnProcessHit, nullptr);
 
         HOOK_BEGIN();
         INSTALL_HOOK_C(BuildSpawnEnvBlock);
         INSTALL_HOOK_C(OptedInMask);
-        // Pending package-index rebuilds create CAppData placeholders for
-        // depot-only configured IDs. Mark those as deliberate unknowns so the
-        // appinfo walk can finish instead of waiting forever for depot data.
+        // Observe resolved app metadata without mutating native pending flags.
         INSTALL_HOOK_C(GetOrAddAppData);
         HOOK_END();
     }
 
     void Uninstall() {
+        g_pCAppInfoCache.store(nullptr, std::memory_order_release);
         UNHOOK_BEGIN();
         UNINSTALL_HOOK(BuildSpawnEnvBlock);
         UNINSTALL_HOOK(OptedInMask);
@@ -183,13 +191,14 @@ namespace Hooks_Misc {
 
         std::string name;
 
-        if (CAPTURE_READY(GetAppDataFromAppInfo)) {
+        void* pAppInfoCache = g_pCAppInfoCache.load(std::memory_order_acquire);
+        if (pAppInfoCache && oGetAppDataFromAppInfo) {
             char buf[256] = {};
             // "common/name" triggers auto-localization: the function detects
             // prefix "common" (keyType=2) + key "name", then tries
             // "name_localized/<current_lang>" before falling back to "name".
             // Returns strlen+1 on success, -1 on failure.
-            int64 len = oGetAppDataFromAppInfo(g_pCAppInfoCache, appId, "common/name",
+            int64 len = oGetAppDataFromAppInfo(pAppInfoCache, appId, "common/name",
                 reinterpret_cast<uint8*>(buf), sizeof(buf));
             if (len > 1)
                 name.assign(buf, static_cast<size_t>(len - 1));
@@ -202,7 +211,18 @@ namespace Hooks_Misc {
 
     bool IsAppInfoId(AppId_t appId)
     {
-        if (appId == 0 || !CAPTURE_READY(GetAppDataFromAppInfo))
+        bool explicitlyUnknown = false;
+        {
+            std::lock_guard lock(g_appInfoKindMutex);
+            const auto it = g_picsAppIds.find(appId);
+            if (it != g_picsAppIds.end())
+            {
+                if (it->second) return true;
+                explicitlyUnknown = true;
+            }
+        }
+        void* pAppInfoCache = g_pCAppInfoCache.load(std::memory_order_acquire);
+        if (appId == 0 || !pAppInfoCache || !oGetAppDataFromAppInfo)
             return false;
 
         // Appinfo's common/name is present for ordinary app records but is
@@ -210,9 +230,34 @@ namespace Hooks_Misc {
         // populate the cache later in the same Steam session.
         char name[256] = {};
         const int64 len = oGetAppDataFromAppInfo(
-            g_pCAppInfoCache, appId, "common/name",
+            pAppInfoCache, appId, "common/name",
             reinterpret_cast<uint8*>(name), static_cast<int32>(sizeof(name)));
-        return len > 1;
+        if (len > 1)
+        {
+            if (explicitlyUnknown)
+                ObservePicsAppId(appId, true);
+            return true;
+        }
+        return false;
+    }
+
+    bool IsDepotOnlyId(AppId_t appId)
+    {
+        std::lock_guard lock(g_appInfoKindMutex);
+        const auto it = g_picsAppIds.find(appId);
+        return it != g_picsAppIds.end() && !it->second;
+    }
+
+    bool ObservePicsAppId(AppId_t appId, bool exists)
+    {
+        if (!appId) return false;
+        std::lock_guard lock(g_appInfoKindMutex);
+        const auto it = g_picsAppIds.find(appId);
+        if (it != g_picsAppIds.end() && it->second == exists) return false;
+        g_picsAppIds.insert_or_assign(appId, exists);
+        LOG_MISC_INFO("Appinfo classification: id={} kind={} (PICS/local cache)",
+                      appId, exists ? "app" : "depot-only");
+        return true;
     }
 
 }

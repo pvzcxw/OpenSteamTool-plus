@@ -107,7 +107,7 @@ void ProcessChanges(const std::vector<FileChange>& changes) {
 
     LOG_PACKAGE_DEBUG("Processing {} Lua file change(s)", luaChanges.size());
     for (const auto& change : luaChanges) {
-        LOG_PACKAGE_TRACE("Lua file {}: {}", ToString(change.action), change.path);
+        LOG_PACKAGE_DEBUG("Lua file {}: {}", ToString(change.action), change.path);
         if (change.action == ChangeAction::Removed) {
             LuaConfig::UnloadFile(change.path);
         } else {

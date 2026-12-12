@@ -6,7 +6,7 @@
 // that don't fit a dedicated category — currently:
 //   * GetAppIDForCurrentPipe  -> captures the SteamEngine pointer
 //   * SpawnProcess            -> OnlineFix detection + 480 rewrite
-//   * GetAppDataFromAppInfo   -> captures the CAppInfoCache pointer
+//   * GetOrAddAppData         -> captures the CAppInfoCache pointer
 namespace Hooks_Misc {
     void Install();
     void Uninstall();
@@ -36,8 +36,14 @@ namespace Hooks_Misc {
     // Get localized game name via GetAppDataFromAppInfo (cached).
     std::string GetGameNameByAppID(AppId_t appId);
 
-    // True when the client-side appinfo cache has metadata for this ID.
-    // Returns false until the GetAppDataFromAppInfo call site is captured.
+    // True for an app confirmed by PICS or the local appinfo cache. The cache
+    // object is obtained from GetOrAddAppData, so this works before Steam has
+    // ever called the name-query helper.
     bool IsAppInfoId(AppId_t appId);
+
+    // Only an explicit PICS unknown_appids result proves that a configured
+    // ID is depot-only. A missing capture/cache entry is still unresolved.
+    bool IsDepotOnlyId(AppId_t appId);
+    bool ObservePicsAppId(AppId_t appId, bool exists);
 
 }

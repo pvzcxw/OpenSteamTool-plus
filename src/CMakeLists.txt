@@ -172,6 +172,27 @@ target_compile_definitions(OpenSteamTool PRIVATE
     $<$<CONFIG:Debug>:OPENSTEAMTOOL_LOGGING_ENABLED>
 )
 
+option(OPENSTEAMTOOL_BUILD_TESTS "Build offline protocol regression tests" OFF)
+if(OPENSTEAMTOOL_BUILD_TESTS)
+    enable_testing()
+    add_executable(pics_regression
+        ../tests/PicsRegression.cpp
+        "${PROTO_GEN_DIR}/steam_messages.pb.cc"
+    )
+    target_include_directories(pics_regression PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}
+        ${PROTO_GEN_DIR}
+    )
+    target_link_libraries(pics_regression PRIVATE
+        $<$<CONFIG:Debug>:libprotobuf>
+        $<$<CONFIG:Release>:libprotobuf-lite>
+    )
+    if(MSVC)
+        target_compile_options(pics_regression PRIVATE /utf-8)
+    endif()
+    add_test(NAME pics_regression COMMAND pics_regression)
+endif()
+
 # ---------------------------------------------------------------------------
 # dwmapi.dll hijack — small loader DLL placed alongside Steam.
 # ---------------------------------------------------------------------------
